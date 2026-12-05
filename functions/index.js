@@ -48,6 +48,26 @@ const paymentFieldValues = {
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RAZORPAY_REGION = "asia-south2"; // must match Firestore region
 
+// ---- Live/test mode guard ---------------------------------------------------
+// Razorpay's Key ID prefix (rzp_live_ / rzp_test_) is the one ground-truth
+// signal for which mode a deploy is actually running in. Logged once per
+// call so a stray test key in production (or the reverse) shows up
+// immediately in the logs. Payments now REQUIRE live mode: this refuses to
+// process anything on a non-live key, so a rollback or a misconfigured
+// secret can never quietly start treating production traffic as a test.
+function requireLiveRazorpayMode(keyId, fnName) {
+  const mode = String(keyId || "").startsWith("rzp_live_")
+    ? "live"
+    : String(keyId || "").startsWith("rzp_test_")
+      ? "test"
+      : "unknown";
+  logger.info(fnName + ": Razorpay mode", { mode });
+  if (mode !== "live") {
+    logger.error(fnName + ": refusing to run — RAZORPAY_KEY_ID is not rzp_live_", { mode });
+    throw new HttpsError("failed-precondition", "Payments are not configured for live mode.");
+  }
+}
+
 // ----- Config -----
 const FROM = "RESCUE <sales@fliptle.com>";
 const REPLY_TO = "sales@fliptle.com";
@@ -287,6 +307,7 @@ exports.createOrder = onCall(
       logger.error("Razorpay secrets not configured");
       throw new HttpsError("failed-precondition", "Payments not configured.");
     }
+    requireLiveRazorpayMode(keyId, "createOrder");
 
     // Razorpay receipt is capped at 40 chars.
     const receipt =
@@ -357,11 +378,13 @@ exports.verifyPayment = onCall(
       throw new HttpsError("invalid-argument", "Unknown plan.");
     }
 
+    const keyId = RAZORPAY_KEY_ID.value();
     const keySecret = RAZORPAY_KEY_SECRET.value();
     if (!keySecret) {
       logger.error("Razorpay secret not configured");
       throw new HttpsError("failed-precondition", "Payments not configured.");
     }
+    requireLiveRazorpayMode(keyId, "verifyPayment");
 
     const expected = crypto
       .createHmac("sha256", keySecret)
@@ -630,8 +653,11 @@ exports.executeScheduledDeletions = onSchedule(
 //      trialStartedAt, set on the server the FIRST time we see this doc and
 //      NEVER overwritten thereafter; 3-day grace after the 14-day mark)
 //   3. Remote Config `testerMode` ON + any planSelections/{email} doc →
-//      "tester". Flip testerMode OFF at public launch to turn this off in
-//      one go without redeploying anything.
+//      "tester". This is read fresh on every call, never cached or stamped
+//      onto the account: testers keep free access ONLY while testerMode
+//      stays ON. Flip it OFF (no redeploy needed) and every tester falls
+//      straight through to their real paid/trial/none status on their very
+//      next getEntitlement call — nothing here grandfathers them in.
 //   4. Otherwise not entitled. If the account had ever been paid or trialled
 //      (record exists but is past grace), reason is "expired"; otherwise
 //      "none".

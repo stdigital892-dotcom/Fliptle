@@ -315,6 +315,15 @@ Razorpay dashboard (**Test mode → Settings → API Keys** while testing;
 in test mode and `rzp_live_` in production. To rotate a key later, run the
 same command again — it just adds a new version.
 
+**Live-mode guard:** `createOrder` and `verifyPayment` both log the active
+mode (`"live"` / `"test"` / `"unknown"`, derived from the `RAZORPAY_KEY_ID`
+prefix) on every call, and now **refuse to run at all unless the key starts
+with `rzp_live_`**. This is intentional and permanent once you've gone
+live: it means a rollback, a stale `.env` value, or an accidental
+`firebase functions:secrets:set RAZORPAY_KEY_ID` back to a test key will
+make payments fail closed (loudly, in the logs) instead of quietly
+processing real traffic against test credentials — or vice versa.
+
 Then redeploy so the functions pick up the new secrets:
 ```
 firebase deploy --only functions
@@ -333,7 +342,13 @@ a user's subscription status, add a callable like `getSubscription({email})`
 in `functions/index.js` (server-side Admin SDK read) rather than opening
 `subscriptions` reads to the client.
 
-### What to test after deploying (test mode)
+### What to test after deploying (test mode only)
+The steps below use Razorpay's published **test** card/UPI instruments —
+they only work against a `rzp_test_` key. Once `RAZORPAY_KEY_ID` is a
+`rzp_live_` key (see the live-mode guard above), these test instruments are
+rejected by Razorpay itself and the functions additionally refuse to run at
+all on a non-live key — so there is no live equivalent of this walkthrough;
+verify a live deploy with a small real payment instead.
 
 1. `firebase functions:list` — confirm `createOrder(asia-south2)` and
    `verifyPayment(asia-south2)` appear.
@@ -374,13 +389,21 @@ still gets written.
 - Reads `email`/`plan` from `payment.notes` — the same `notes: { email, plan }`
   that `createOrder` already passes to the Razorpay Orders API, echoed back
   onto the payment entity.
-- **Idempotent:** inside a Firestore transaction, skips the write if
-  `subscriptions/{email}.razorpayPaymentId` already equals this payment's id
-  and `status` is already `"active"` — so a Razorpay retry, or a race against
-  `verifyPayment` writing the same payment, never double-writes.
+- **Idempotent:** both this webhook and `verifyPayment` call the same shared
+  `subscription.applyPayment()` helper (see `subscription.js`), inside a
+  Firestore transaction. It only ever EXTENDS `expiresAt` once per distinct
+  Razorpay payment id: if `subscriptions/{email}.lastPaymentId` already
+  equals the payment id being applied, the prepaid period is left exactly as
+  it is — so a Razorpay retry of this webhook, or a race against
+  `verifyPayment` applying the same payment first, can never extend the
+  period twice or create two subscription records for one payment. (No
+  email is sent on a successful payment today, so there is nothing to
+  double-send either.)
 
 **Register it:** Razorpay dashboard → **Settings → Webhooks → Add New
-Webhook**. Active events: `payment.captured`. URL: the function's deployed
+Webhook**. Active events: `payment.captured` — the only event this webhook
+does anything with; anything else it receives is acknowledged and ignored.
+URL: the function's deployed
 URL (`firebase deploy` prints it; format is
 `https://asia-south2-<project-id>.cloudfunctions.net/razorpayWebhook`).
 Razorpay generates a signing secret for the webhook at that point — that's a
@@ -391,6 +414,17 @@ firebase functions:secrets:set RAZORPAY_WEBHOOK_SECRET
 ```
 
 then redeploy so the function picks it up.
+
+**Known gap — refunds do not revoke access.** `razorpayWebhook` only acts on
+`payment.captured`; a `refund.processed` (or any other) event is currently
+acknowledged and ignored, same as every other event type. There is no code
+anywhere that revokes a `subscriptions/{email}` doc's access when a payment
+is later refunded. If you want a refund to actually end access, that needs
+new webhook logic (handling `refund.processed`, looking up the subscription
+by `razorpayPaymentId`, and either deleting it or setting `status` to
+something `getEntitlement`/`subscription.isPaidActive` treats as not
+entitled) — deliberately not built here, since this pass was configuration
+and verification only, not a payment/webhook logic change.
 
 ---
 
