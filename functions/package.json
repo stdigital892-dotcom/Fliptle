@@ -2,7 +2,7 @@
   "name": "functions",
   "description": "RESCUE Cloud Functions \u2014 sends a Resend welcome/offer email on waitlist signup",
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "main": "index.js",
   "private": true,
