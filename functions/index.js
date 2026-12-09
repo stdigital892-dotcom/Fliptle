@@ -40,6 +40,8 @@ const PAID_PLANS = {
 // matter which path processes it first. See subscription.js.
 const subscription = require("./subscription");
 const expiryEmail = require("./expiry-email");
+const paymentEmail = require("./payment-email");
+const { trimSecret } = require("./secrets");
 const paymentFieldValues = {
   timestampFromMs: (ms) => admin.firestore.Timestamp.fromMillis(ms),
   serverTimestamp: () => admin.firestore.FieldValue.serverTimestamp(),
@@ -301,8 +303,25 @@ exports.createOrder = onCall(
       throw new HttpsError("invalid-argument", "Unknown plan.");
     }
 
-    const keyId = RAZORPAY_KEY_ID.value();
-    const keySecret = RAZORPAY_KEY_SECRET.value();
+    // Wrong-email guard: refuse to create an order for an email that isn't a
+    // known Rescue app account. appSignups/{email} is written by the Android
+    // app on every sign-in (see WEBSITE_SETUP.md) — by the time a real user
+    // reaches offer.html through their emailed link, this doc already
+    // exists, so the normal flow is unaffected. This only blocks an email
+    // that was typed/pasted wrong and never actually signed into the app —
+    // there would be no app account for a payment to activate anyway.
+    // Unrelated to testerMode or the trial flow, which never call createOrder.
+    const signupSnap = await admin.firestore().doc("appSignups/" + email).get();
+    if (!signupSnap.exists) {
+      logger.warn("createOrder: refusing — email is not a known app account");
+      throw new HttpsError(
+        "permission-denied",
+        "Use the email you signed in with in the Rescue app."
+      );
+    }
+
+    const keyId = trimSecret(RAZORPAY_KEY_ID.value());
+    const keySecret = trimSecret(RAZORPAY_KEY_SECRET.value());
     if (!keyId || !keySecret) {
       logger.error("Razorpay secrets not configured");
       throw new HttpsError("failed-precondition", "Payments not configured.");
@@ -355,7 +374,7 @@ exports.createOrder = onCall(
 
 exports.verifyPayment = onCall(
   {
-    secrets: [RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET],
+    secrets: [RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RESEND_API_KEY],
     region: RAZORPAY_REGION,
     cors: true,
   },
@@ -378,8 +397,8 @@ exports.verifyPayment = onCall(
       throw new HttpsError("invalid-argument", "Unknown plan.");
     }
 
-    const keyId = RAZORPAY_KEY_ID.value();
-    const keySecret = RAZORPAY_KEY_SECRET.value();
+    const keyId = trimSecret(RAZORPAY_KEY_ID.value());
+    const keySecret = trimSecret(RAZORPAY_KEY_SECRET.value());
     if (!keySecret) {
       logger.error("Razorpay secret not configured");
       throw new HttpsError("failed-precondition", "Payments not configured.");
@@ -421,6 +440,27 @@ exports.verifyPayment = onCall(
     logger.info("Subscription activated", {
       email, plan: planId, paymentId, applied: result.applied,
     });
+
+    // Confirmation email: only on the call that actually extended expiresAt
+    // (result.applied) — razorpayWebhook gates on the same flag from the
+    // same shared applyPayment(), so whichever of the two paths wins the
+    // transaction for this payment id is the only one that ever emails.
+    if (result.applied) {
+      try {
+        await sendPaymentConfirmationEmailNow({
+          email,
+          planName: plan.name,
+          amountRupees: plan.amountPaise / 100,
+          currency: plan.currency,
+          expiresAtMs: result.expiresAtMs,
+        });
+      } catch (e) {
+        logger.error("verifyPayment: payment confirmation email failed", {
+          paymentId, message: e && e.message,
+        });
+      }
+    }
+
     return {
       status: "active",
       plan: planId,
@@ -825,6 +865,21 @@ exports.getEntitlement = onCall(
 // installs/{uid}). Same Resend secret as the waitlist/app welcome emails —
 // no new paid service.
 // ============================================================================
+async function sendPaymentConfirmationEmailNow({ email, planName, amountRupees, currency, expiresAtMs }) {
+  const resend = new Resend(RESEND_API_KEY.value());
+  const { error } = await resend.emails.send({
+    from: FROM,
+    to: [email],
+    replyTo: REPLY_TO,
+    subject: paymentEmail.SUBJECT,
+    html: paymentEmail.buildHtml({ planName, amountRupees, currency, expiresAtMs }),
+    text: paymentEmail.buildText({ planName, amountRupees, currency, expiresAtMs }),
+  });
+  if (error) {
+    throw new Error("Resend error: " + (error.message || JSON.stringify(error)));
+  }
+}
+
 async function sendExpiryRenewalEmailNow(email, planName, expiresAtMs) {
   const resend = new Resend(RESEND_API_KEY.value());
   const { error } = await resend.emails.send({
@@ -920,16 +975,17 @@ exports.sendExpiryRenewalEmail = onCall(
 const rzpWebhook = require("./razorpay-webhook");
 
 exports.razorpayWebhook = onRequest(
-  { secrets: [RAZORPAY_WEBHOOK_SECRET], region: RAZORPAY_REGION },
+  { secrets: [RAZORPAY_WEBHOOK_SECRET, RESEND_API_KEY], region: RAZORPAY_REGION },
   (req, res) =>
     rzpWebhook.handleRequest(req, res, {
       db: admin.firestore(),
       fv: paymentFieldValues,
       logger,
-      webhookSecret: () => RAZORPAY_WEBHOOK_SECRET.value(),
+      webhookSecret: () => trimSecret(RAZORPAY_WEBHOOK_SECRET.value()),
       paidPlans: PAID_PLANS,
       emailRe: EMAIL_RE,
       nowMs: admin.firestore.Timestamp.now().toMillis(),
+      sendPaymentConfirmationEmail: sendPaymentConfirmationEmailNow,
     })
 );
 

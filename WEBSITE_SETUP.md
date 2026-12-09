@@ -426,6 +426,37 @@ something `getEntitlement`/`subscription.isPaidActive` treats as not
 entitled) — deliberately not built here, since this pass was configuration
 and verification only, not a payment/webhook logic change.
 
+**Wrong-email guard.** `createOrder` refuses to create a Razorpay order for an
+email that isn't a known Rescue app account — checked against
+`appSignups/{email}` (doc ID = the lowercased email, written by the Android
+app on every sign-in; see section 4 below). An email that was typed or pasted
+wrong, and never actually signed into the app, gets `permission-denied` with
+the message `"Use the email you signed in with in the Rescue app."` instead
+of silently creating an order nothing can ever activate. The normal flow
+(app sign-in → `sendAppWelcomeEmail` → offer.html link → pay) is unaffected,
+since `appSignups/{email}` already exists by the time that link is opened.
+`testerMode` and the free-trial flow don't call `createOrder` at all, so
+neither is affected either.
+
+**Payment confirmation email.** After a Razorpay payment is verified (either
+by `verifyPayment` or by `razorpayWebhook`), one email is sent via the
+existing Resend sender — plan name, amount, the date the plan is active
+until, and "Open the Rescue app to continue." (copy never says "Buy" or
+"Purchase" — see `functions/payment-email.js`). Idempotent on the Razorpay
+payment id: it's only sent by whichever call's `subscription.applyPayment()`
+actually returned `applied: true` for that payment id, and that flag is
+exclusive between `verifyPayment` and `razorpayWebhook` by construction (the
+Firestore transaction in `subscription.js` lets only one caller win per
+payment id) — so a duplicate webhook delivery, or the webhook firing for a
+payment `verifyPayment` already processed, never sends a second email.
+
+**Secret trimming.** `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and
+`RAZORPAY_WEBHOOK_SECRET` are all passed through `trimSecret()`
+(`functions/secrets.js`) at the point they're read — a value pasted or piped
+into `firebase functions:secrets:set` can pick up a trailing newline or
+space, which would otherwise silently break the live-mode guard, the
+Razorpay Basic Auth header, and the webhook HMAC check.
+
 ---
 
 ## 7. Account deletion (72-hour delay)

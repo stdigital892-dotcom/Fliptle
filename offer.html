@@ -649,6 +649,8 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
         // Silent when the user just closed the Razorpay modal.
         if (err && err.message === 'payment_dismissed') {
           setPlansMsg('', false);
+        } else if (err && err.message === 'Use the email you signed in with in the Rescue app.') {
+          setPlansMsg(err.message, true);
         } else if (err && err.message === 'payment_processing') {
           // Payment succeeded at Razorpay; subscriptions/{email} hasn't shown
           // up yet. NEVER call this a failure — the webhook is our safety net

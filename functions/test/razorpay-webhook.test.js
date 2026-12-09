@@ -27,9 +27,10 @@ function fv() {
   };
 }
 
-function env(initial = {}) {
+function env(initial = {}, overrides = {}) {
   const fs = F.makeFirestore(initial);
   const logger = F.makeLogger();
+  const emailCalls = [];
   const deps = {
     db: fs.db,
     fv: fv(),
@@ -38,8 +39,10 @@ function env(initial = {}) {
     paidPlans: PAID_PLANS,
     emailRe: EMAIL_RE,
     nowMs: NOW,
+    sendPaymentConfirmationEmail: async (params) => { emailCalls.push(params); },
+    ...overrides,
   };
-  return { ...fs, logger, deps };
+  return { ...fs, logger, deps, emailCalls };
 }
 
 function capturedEvent(entityOverrides = {}) {
@@ -183,6 +186,65 @@ test("a captured payment with no resolvable email is rejected without writing an
   const body = capturedEvent({ notes: { plan: "monthly" }, email: "" });
   await webhook.handleRequest(post(body), res, e.deps);
   assert.equal(res.statusCode, 400);
+});
+
+// ---- payment confirmation email idempotency ---------------------------------
+
+test("sends exactly one confirmation email for a new captured payment", async () => {
+  const e = env();
+  const res = F.makeRes();
+  await webhook.handleRequest(post(capturedEvent()), res, e.deps);
+  assert.equal(res.statusCode, 200);
+  assert.equal(e.emailCalls.length, 1);
+  assert.equal(e.emailCalls[0].email, "a@x.com");
+  assert.equal(e.emailCalls[0].planName, "Monthly");
+});
+
+test("a duplicate webhook delivery of the same payment id sends no second email", async () => {
+  const e = env();
+  await webhook.handleRequest(post(capturedEvent()), F.makeRes(), e.deps);
+  await webhook.handleRequest(post(capturedEvent()), F.makeRes(), e.deps);
+  assert.equal(e.emailCalls.length, 1);
+});
+
+test("if verifyPayment already applied this payment id, the webhook sends no email", async () => {
+  // Simulates verifyPayment having already run applyPayment() for this exact
+  // payment id (same lastPaymentId) before the webhook arrives.
+  const e = env({
+    "subscriptions/a@x.com": {
+      email: "a@x.com", plan: "monthly", status: "active",
+      lastPaymentId: "pay_1", expiresAt: { toMillis: () => NOW + 30 * DAY },
+    },
+  });
+  const res = F.makeRes();
+  await webhook.handleRequest(post(capturedEvent()), res, e.deps);
+  assert.equal(res.statusCode, 200);
+  assert.equal(e.emailCalls.length, 0);
+});
+
+test("a rejected (unknown-plan) payment sends no confirmation email", async () => {
+  const e = env();
+  const body = capturedEvent({ notes: { email: "a@x.com", plan: "weekly" } });
+  await webhook.handleRequest(post(body), F.makeRes(), e.deps);
+  assert.equal(e.emailCalls.length, 0);
+});
+
+test("a confirmation email failure does not turn a successful payment into an error response", async () => {
+  const e = env({}, {
+    sendPaymentConfirmationEmail: async () => { throw new Error("resend down"); },
+  });
+  const res = F.makeRes();
+  await webhook.handleRequest(post(capturedEvent()), res, e.deps);
+  assert.equal(res.statusCode, 200);
+  assert.equal(e.store.get("subscriptions/a@x.com").plan, "monthly");
+});
+
+test("works fine when the caller supplies no sendPaymentConfirmationEmail dep at all", async () => {
+  const e = env();
+  delete e.deps.sendPaymentConfirmationEmail;
+  const res = F.makeRes();
+  await webhook.handleRequest(post(capturedEvent()), res, e.deps);
+  assert.equal(res.statusCode, 200);
 });
 
 // ---- verifySignature (pure helper) ------------------------------------------

@@ -136,6 +136,28 @@ async function handleRequest(req, res, deps) {
     logger.info("Razorpay webhook: subscription confirmed", {
       paymentId: payment.id, orderId: payment.order_id || null, applied: result.applied,
     });
+
+    // Confirmation email: only on the call that actually extended expiresAt
+    // (result.applied) — that flag is exclusive with verifyPayment's, so a
+    // retried webhook delivery, or the same payment also handled by
+    // verifyPayment, never sends a second email. Best-effort: never lets an
+    // email failure turn an already-successful payment into an error response.
+    if (result.applied && typeof deps.sendPaymentConfirmationEmail === "function") {
+      try {
+        await deps.sendPaymentConfirmationEmail({
+          email,
+          planName: plan.name,
+          amountRupees: typeof payment.amount === "number" ? payment.amount / 100 : plan.amountPaise / 100,
+          currency: payment.currency || plan.currency || "INR",
+          expiresAtMs: result.expiresAtMs,
+        });
+      } catch (e) {
+        logger.error("Razorpay webhook: payment confirmation email failed", {
+          paymentId: payment.id, message: e && e.message,
+        });
+      }
+    }
+
     res.status(200).send("ok");
   } catch (e) {
     logger.error("Razorpay webhook: Firestore write failed", {
