@@ -400,6 +400,7 @@
     <string name="wizard_domains_title">Block domains</string>
     <string name="wizard_domains_body">Add the websites to block. Tap one to remove it.</string>
     <string name="wizard_domain_tap_remove">tap to remove</string>
+    <string name="wizard_domains_surface_note">Blocking youtube.com or instagram.com also blocks those apps. Turn on Shorts/Reels blocking to block only Shorts and Reels in the app.</string>
     <string name="wizard_surfaces_title">Shorts and Reels</string>
     <string name="wizard_surfaces_body">Block the full-screen Reels and Shorts players. The rest of Instagram and YouTube stays usable. Needs the Accessibility service to be on.</string>
     <string name="wizard_reels_label">Instagram Reels</string>
@@ -412,6 +413,8 @@
     <string name="wizard_summary_domains">Domains blocked: %1$d</string>
     <string name="wizard_summary_reels">Instagram Reels and Stories: %1$s</string>
     <string name="wizard_summary_shorts">YouTube Shorts: %1$s</string>
+    <string name="wizard_youtube_exclusion_note">YouTube app stays usable; Shorts blocked.</string>
+    <string name="wizard_instagram_exclusion_note">Instagram app stays usable; Reels blocked.</string>
     <string name="wizard_on">On</string>
     <string name="wizard_off">Off</string>
     <string name="wizard_empty_hint">Block at least one app, domain, Reels or Shorts to start.</string>

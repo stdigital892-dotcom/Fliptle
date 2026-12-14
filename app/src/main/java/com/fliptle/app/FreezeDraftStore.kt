@@ -81,6 +81,11 @@ class FreezeDraftStore(context: Context) {
         val surfaces = SurfaceBlocklist(appContext)
         surfaces.reels = reels
         surfaces.shorts = shorts
+        // setUserDomains() above already recomputes BlockedDomainApps, but
+        // against the surfaces values as they were BEFORE the two lines
+        // just above changed them -- recompute again now that both the
+        // domain list and the surface toggles reflect the committed state.
+        BlockedDomainApps.recompute(appContext)
     }
 
     /** Forget the draft so the next wizard run re-seeds from the live values. */
