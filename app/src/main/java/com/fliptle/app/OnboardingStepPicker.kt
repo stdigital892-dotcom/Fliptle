@@ -12,6 +12,25 @@ package com.fliptle.app
 enum class OnboardingStep { SIGN_IN, USAGE, OVERLAY, ACCESSIBILITY, BATTERY, DONE }
 
 object OnboardingStepPicker {
+
+    /**
+     * True once the atmospheric Intro screen no longer needs to be shown:
+     * signed in, OR any single enforcement permission already granted (this
+     * covers [signedIn] being transiently false right after a process
+     * restart, before Firebase Auth has restored its persisted session -- a
+     * granted permission is independent proof this device has been through
+     * onboarding before), OR a step saved from before an Activity recreation
+     * was already past Intro.
+     */
+    fun everPastIntro(
+        signedIn: Boolean,
+        usage: Boolean,
+        overlay: Boolean,
+        accessibility: Boolean,
+        battery: Boolean,
+        savedStepWasPastIntro: Boolean
+    ): Boolean = signedIn || usage || overlay || accessibility || battery || savedStepWasPastIntro
+
     fun firstUnsatisfiedStep(
         signedIn: Boolean,
         nameHandled: Boolean,
