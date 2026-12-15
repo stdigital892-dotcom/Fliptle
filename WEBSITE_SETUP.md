@@ -300,11 +300,27 @@ never has to touch the Razorpay Key Secret:
   (`x-appengine-country`, `x-country-code`, `cf-ipcountry`; none of these
   actually arrive on a direct Cloud Functions call today, but they're
   checked in case a CDN/load balancer is ever put in front), then from a
-  free, keyless IP-to-country lookup (`ipapi.co`) on the caller's IP. The
-  offer page's "Pricing region" selector only ever passes `region: "IN"` or
+  free, keyless IP-to-country lookup against three providers in order —
+  `ipapi.co`, then `country.is`, then `ipwho.is` — stopping at the first
+  valid two-letter result, each with its own 2s timeout. The IP used for
+  that lookup is the **rightmost** entry of `X-Forwarded-For` (the one
+  Google's Cloud Run/Functions front end itself appends from the real TCP
+  connection — earlier entries are client-supplied and freely forgeable),
+  falling back to `req.ip` only if `X-Forwarded-For` is absent; a private/
+  internal address (`10.x`, `169.254.x`, `127.x`, `::1`) is never sent to a
+  provider. `createOrder`/`getPricing` log a structured line with the
+  winning source (`"header"` / a provider name / `"none"`), the detected
+  country, and the caller's **IP version only** (4 or 6) — never the IP
+  itself — plus, when nothing answered, why (`no_ip` / `private_ip` /
+  `all_providers_failed`, with each provider's own outcome). The offer
+  page's "Pricing region" selector only ever passes `region: "IN"` or
   `"ROW"`, which only chooses between the IN table and the non-IN tables —
   it can never select TIER1 vs TIER2 itself, and the server always computes
-  the actual amount regardless of what the client sends.
+  the actual amount regardless of what the client sends. An `"IN"` override
+  is only honoured when the server detected India itself, or detection
+  failed outright — a positively detected different country always wins
+  (see `pricing.js`'s `resolveTier`, closing a loophole where anyone could
+  otherwise claim the INR price from outside India).
 - **`getPricing`** — takes `{ region }` (optional override), runs the same
   detection + price lookup as `createOrder`, and returns
   `{ currency, monthly, annual, region }` for display only. `createOrder`

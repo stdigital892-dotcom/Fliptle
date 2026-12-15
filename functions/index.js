@@ -49,6 +49,31 @@ function effectiveRegionOverride(request, countryCode, regionOverride) {
   return regionOverride;
 }
 
+/**
+ * Runs geo.detectCountry and logs a structured line with exactly what
+ * happened — source (header / provider name / "none"), the detected
+ * country, and the IP VERSION ONLY (never the IP itself) — then returns
+ * just the country code (or null) for pricing to use. Shared by createOrder
+ * and getPricing so both log identically.
+ */
+async function detectCountryLogged(request, fnName) {
+  const ip = geo.clientIp(request.rawRequest);
+  let detection;
+  try {
+    detection = await geo.detectCountry(request.rawRequest, fetch);
+  } catch (e) {
+    detection = { country: null, source: null, attempts: [], reason: "error:" + (e && e.message) };
+  }
+  logger.info(fnName + ": country detection", {
+    source: detection.source || "none",
+    country: detection.country || null,
+    ipVersion: geo.ipVersion(ip),
+    reason: detection.country ? undefined : detection.reason || null,
+    attempts: detection.attempts && detection.attempts.length ? detection.attempts : undefined,
+  });
+  return detection.country || null;
+}
+
 // Prepaid-period subscription logic shared by verifyPayment and
 // razorpayWebhook, so a payment is applied identically and exactly once no
 // matter which path processes it first. See subscription.js.
@@ -348,9 +373,9 @@ exports.createOrder = onCall(
     requireLiveRazorpayMode(keyId, "createOrder");
 
     // Country is detected on the SERVER — never trusted from the client.
-    // Headers first (no network), then a free keyless IP lookup; detectCountry
-    // never throws, but guard anyway so a geo failure never blocks a sale.
-    const countryCode = await geo.detectCountry(request.rawRequest, fetch).catch(() => null);
+    // Headers first (no network), then a free keyless IP lookup across
+    // several providers; detectCountryLogged never throws.
+    const countryCode = await detectCountryLogged(request, "createOrder");
     const price = pricing.priceFor(
       planId, countryCode, effectiveRegionOverride(request, countryCode, regionOverride)
     );
@@ -632,7 +657,7 @@ exports.getPricing = onCall(
   async (request) => {
     const regionParam = String((request.data || {}).region || "").toUpperCase();
     const regionOverride = regionParam === "IN" || regionParam === "ROW" ? regionParam : "";
-    const countryCode = await geo.detectCountry(request.rawRequest, fetch).catch(() => null);
+    const countryCode = await detectCountryLogged(request, "getPricing");
     const effectiveRegion = effectiveRegionOverride(request, countryCode, regionOverride);
     const monthly = pricing.priceFor("monthly", countryCode, effectiveRegion);
     const annual = pricing.priceFor("annual", countryCode, effectiveRegion);
