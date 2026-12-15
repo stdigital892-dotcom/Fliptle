@@ -15,6 +15,7 @@
 
 const crypto = require("crypto");
 const subscription = require("./subscription");
+const pricing = require("./pricing");
 
 /**
  * X-Razorpay-Signature is hex(HMAC-SHA256(rawBody, webhookSecret)) — unlike
@@ -33,9 +34,7 @@ function verifySignature(rawBody, header, secret) {
 /**
  * The whole endpoint.
  *
- * deps: { db, fv, logger, webhookSecret(), paidPlans, emailRe, nowMs }
- *   - paidPlans: the PAID_PLANS catalog, { monthly: {name, amountPaise,
- *     currency}, annual: {...} }.
+ * deps: { db, fv, logger, webhookSecret(), emailRe, nowMs, sendPaymentConfirmationEmail? }
  *   - emailRe: validates a resolved email address.
  *   - nowMs: the server clock, read once by the caller for this request.
  */
@@ -89,6 +88,7 @@ async function handleRequest(req, res, deps) {
   const notes = payment.notes || {};
   const email = String(notes.email || payment.email || "").trim().toLowerCase();
   const planId = String(notes.plan || "").trim().toLowerCase();
+  const tier = String(notes.tier || "").trim().toUpperCase();
 
   if (!deps.emailRe.test(email)) {
     logger.error("Razorpay webhook: payment.captured with no resolvable email", {
@@ -98,18 +98,30 @@ async function handleRequest(req, res, deps) {
     return;
   }
 
-  const plan = deps.paidPlans[planId];
+  const plan = pricing.priceForTier(planId, tier);
   if (!plan) {
     // Can't compute a prepaid period without a known plan — writing a doc
     // with no expiry would be unsafe now that entitlement is expiry-based.
-    // createOrder always sets notes.plan/notes.email together before an
+    // createOrder always sets notes.plan/notes.tier together before an
     // order can exist (see index.js), so a legitimate payment from this
-    // app always has a valid plan here; this branch is for anything else —
-    // e.g. a payment made by some other means that doesn't share that
-    // invariant. Log ONLY the payment id and a fixed reason: never planId
-    // itself (that's notes content) or anything else from the payload.
+    // app always has both here; this branch is for anything else — e.g. a
+    // payment made by some other means that doesn't share that invariant.
+    // Log ONLY the payment id and a fixed reason: never planId/tier
+    // themselves (that's notes content) or anything else from the payload.
     logger.error("Razorpay webhook: rejected: invalid plan", { paymentId: payment.id });
     res.status(400).send("Unknown or missing plan");
+    return;
+  }
+
+  // The amount/currency Razorpay actually captured must match what
+  // createOrder priced for this plan+tier. A real payment from this app's
+  // own createOrder always matches; anything else (a tampered client, or a
+  // payment made some other way) is rejected without writing a subscription.
+  const gotAmount = typeof payment.amount === "number" ? payment.amount : null;
+  const gotCurrency = typeof payment.currency === "string" ? payment.currency : null;
+  if (gotAmount !== plan.amount || gotCurrency !== plan.currency) {
+    logger.error("Razorpay webhook: rejected: amount/currency mismatch", { paymentId: payment.id });
+    res.status(400).send("Amount mismatch");
     return;
   }
 
@@ -123,9 +135,9 @@ async function handleRequest(req, res, deps) {
       {
         email,
         planId,
-        planName: plan.name,
-        amountRupees: typeof payment.amount === "number" ? payment.amount / 100 : plan.amountPaise / 100,
-        currency: payment.currency || plan.currency || "INR",
+        planName: plan.planName,
+        amountRupees: plan.amount / 100, // major units of whichever currency — rupees or dollars
+        currency: plan.currency,
         paymentId: payment.id,
         orderId: payment.order_id || null,
         source: "webhook",
@@ -146,9 +158,9 @@ async function handleRequest(req, res, deps) {
       try {
         await deps.sendPaymentConfirmationEmail({
           email,
-          planName: plan.name,
-          amountRupees: typeof payment.amount === "number" ? payment.amount / 100 : plan.amountPaise / 100,
-          currency: payment.currency || plan.currency || "INR",
+          planName: plan.planName,
+          amountRupees: plan.amount / 100,
+          currency: plan.currency,
           expiresAtMs: result.expiresAtMs,
         });
       } catch (e) {

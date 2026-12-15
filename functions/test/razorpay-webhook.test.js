@@ -7,10 +7,6 @@ const webhook = require("../razorpay-webhook");
 
 const SECRET = "whsec_test_secret";
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const PAID_PLANS = {
-  monthly: { name: "Monthly", amountPaise: 9900,  currency: "INR" },
-  annual:  { name: "Annual",  amountPaise: 79900, currency: "INR" },
-};
 const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2026, 9, 6, 12, 0, 0);
 
@@ -36,7 +32,6 @@ function env(initial = {}, overrides = {}) {
     fv: fv(),
     logger,
     webhookSecret: () => SECRET,
-    paidPlans: PAID_PLANS,
     emailRe: EMAIL_RE,
     nowMs: NOW,
     sendPaymentConfirmationEmail: async (params) => { emailCalls.push(params); },
@@ -56,7 +51,7 @@ function capturedEvent(entityOverrides = {}) {
           currency: "INR",
           email: "razorpay-fallback@example.com", // must never leak into a rejection log
           order_id: "order_1",
-          notes: { email: "a@x.com", plan: "monthly" },
+          notes: { email: "a@x.com", plan: "monthly", tier: "IN" },
           ...entityOverrides,
         },
       },
@@ -144,6 +139,65 @@ test("an unresolvable plan from a non-Razorpay-created payment is still rejected
   await webhook.handleRequest(post(body), res, e.deps);
   assert.equal(res.statusCode, 400);
   assert.equal(e.store.has("subscriptions/someone@elsewhere.com"), false);
+});
+
+// ---- multi-currency pricing: amount/currency must match the server price --
+
+test("rejects a captured payment whose amount doesn't match the server price for its tier, writing nothing", async () => {
+  const e = env();
+  const res = F.makeRes();
+  // Tier IN monthly should be 9900 INR — tampered down to 100.
+  const body = capturedEvent({ amount: 100 });
+  await webhook.handleRequest(post(body), res, e.deps);
+  assert.equal(res.statusCode, 400);
+  assert.equal(e.store.has("subscriptions/a@x.com"), false);
+});
+
+test("rejects a captured payment whose currency doesn't match the server price for its tier", async () => {
+  const e = env();
+  const res = F.makeRes();
+  // Tier IN monthly must be settled in INR, not USD, even at the same amount.
+  const body = capturedEvent({ currency: "USD" });
+  await webhook.handleRequest(post(body), res, e.deps);
+  assert.equal(res.statusCode, 400);
+  assert.equal(e.store.has("subscriptions/a@x.com"), false);
+});
+
+test("a TIER1 USD payment is applied correctly and idempotently", async () => {
+  const e = env();
+  const body = capturedEvent({
+    amount: 399, currency: "USD", notes: { email: "b@x.com", plan: "monthly", tier: "TIER1" },
+  });
+  const res1 = F.makeRes();
+  await webhook.handleRequest(post(body), res1, e.deps);
+  assert.equal(res1.statusCode, 200);
+  const doc = e.store.get("subscriptions/b@x.com");
+  assert.equal(doc.currency, "USD");
+  assert.equal(doc.amount, 3.99);
+  assert.equal(doc.expiresAt.toMillis(), NOW + 30 * DAY);
+
+  // Duplicate delivery of the same payment id: applied once, no second email,
+  // expiresAt unchanged.
+  const res2 = F.makeRes();
+  await webhook.handleRequest(post(body), res2, e.deps);
+  assert.equal(res2.statusCode, 200);
+  assert.equal(e.store.get("subscriptions/b@x.com").expiresAt.toMillis(), NOW + 30 * DAY);
+  assert.equal(e.emailCalls.length, 1);
+});
+
+test("a TIER2 USD annual payment prices and applies correctly", async () => {
+  const e = env();
+  const body = capturedEvent({
+    amount: 1499, currency: "USD", order_id: "order_2",
+    notes: { email: "c@x.com", plan: "annual", tier: "TIER2" },
+  });
+  const res = F.makeRes();
+  await webhook.handleRequest(post(body), res, e.deps);
+  assert.equal(res.statusCode, 200);
+  const doc = e.store.get("subscriptions/c@x.com");
+  assert.equal(doc.currency, "USD");
+  assert.equal(doc.amount, 14.99);
+  assert.equal(doc.expiresAt.toMillis(), NOW + 365 * DAY);
 });
 
 // ---- other guards, unchanged behaviour --------------------------------------

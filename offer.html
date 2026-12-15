@@ -170,6 +170,18 @@ h1.welcome-heading{
 .plans-msg{margin-top:16px;font-size:.9rem;font-weight:500;min-height:1.2em;text-align:center}
 .plans-msg.err{color:#ff7a7a}
 
+/* ---- pricing region selector ---- */
+.pricing-region{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin-bottom:22px}
+.pricing-region label{
+  display:inline-flex;align-items:center;gap:7px;cursor:pointer;
+  background:var(--panel);border:1px solid var(--line);border-radius:30px;
+  padding:7px 16px;font-size:.82rem;font-weight:600;color:var(--muted);
+  transition:border-color .2s,color .2s,background .2s;
+}
+.pricing-region input{accent-color:var(--accent)}
+.pricing-region label:has(input:checked){border-color:var(--accent);color:var(--text);background:rgba(255,34,51,.08)}
+.price-region-note{font-size:.78rem;color:var(--muted);margin:-12px 0 20px;text-align:center}
+
 /* ---- FOOTER ---- */
 footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line);color:var(--muted);font-size:.8rem}
 .footer-legal{display:flex;gap:16px;justify-content:center;flex-wrap:wrap;margin:14px 0}
@@ -267,11 +279,17 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
     <p class="section-label">Choose your plan</p>
     <h2>Start free. Upgrade whenever you're ready.</h2>
 
+    <div class="pricing-region" id="pricingRegion" role="radiogroup" aria-label="Pricing region">
+      <label><input type="radio" name="pricingRegion" value="IN" /> India (₹)</label>
+      <label><input type="radio" name="pricingRegion" value="ROW" /> Rest of world ($)</label>
+    </div>
+    <p class="price-region-note">Prices shown for your region.</p>
+
     <div class="plans-grid">
       <div class="plan-card" data-card="trial">
         <span class="plan-badge">Try it first</span>
         <div class="plan-name">Free Trial</div>
-        <div class="plan-price">₹0 <span class="period">/ 14 days</span></div>
+        <div class="plan-price">Free <span class="period">/ 14 days</span></div>
         <p class="plan-note">Full access for 14 days. No card needed.</p>
         <button class="plan-cta" type="button" data-plan="trial">Choose this plan</button>
       </div>
@@ -279,16 +297,16 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
       <div class="plan-card" data-card="monthly">
         <span class="plan-badge">Flexible</span>
         <div class="plan-name">Monthly</div>
-        <div class="plan-price">₹99 <span class="period">/ 30 days</span></div>
+        <div class="plan-price"><span id="priceMonthly">—</span> <span class="period">/ 30 days</span></div>
         <p class="plan-note">Pay for 30 days of access. Renew anytime — no auto-renewal or auto-debit.</p>
         <button class="plan-cta" type="button" data-plan="monthly">Choose this plan</button>
       </div>
 
       <div class="plan-card highlight" data-card="annual">
-        <span class="plan-badge">Save ₹389 · 33% off</span>
+        <span class="plan-badge" id="annualBadge">Best value</span>
         <div class="plan-name">Annual</div>
-        <div class="plan-price">₹799 <span class="period">/ 365 days</span></div>
-        <p class="plan-note">Pay for 365 days of access — works out to ₹66/month. No auto-renewal.</p>
+        <div class="plan-price"><span id="priceAnnual">—</span> <span class="period">/ 365 days</span></div>
+        <p class="plan-note" id="annualNote">Pay for 365 days of access. No auto-renewal.</p>
         <button class="plan-cta" type="button" data-plan="annual">Choose this plan</button>
       </div>
     </div>
@@ -350,9 +368,19 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
     },
     // Paid plans go through the Cloud Functions. The Key Secret never touches
     // the browser — only the server holds it and verifies the signature.
-    async createOrder(email, planId) {
+    // `region` is only ever "IN" or "ROW" (the Pricing region selector) —
+    // the server still always computes the actual amount and currency.
+    async createOrder(email, planId, region) {
       const call = httpsCallable(fns, "createOrder");
-      const result = await call({ email, plan: planId });
+      const result = await call({ email, plan: planId, region: region || "" });
+      return result.data;
+    },
+    // Display-only price lookup — same server-side country detection +
+    // price table createOrder uses, so what's shown always matches what
+    // will actually be charged for the same region input.
+    async getPricing(region) {
+      const call = httpsCallable(fns, "getPricing");
+      const result = await call({ region: region || "" });
       return result.data;
     },
     async verifyPayment(payload) {
@@ -465,6 +493,69 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
     plansMsg.className = 'plans-msg' + (isErr ? ' err' : '');
   }
 
+  // ---- Pricing region: selector only ever picks between "IN" and "ROW" —
+  // the server (getPricing / createOrder) always computes the actual
+  // amount and currency; this is display + what gets sent as a hint. ----
+  var pricingRegionEl = document.getElementById('pricingRegion');
+  var priceMonthlyEl = document.getElementById('priceMonthly');
+  var priceAnnualEl = document.getElementById('priceAnnual');
+  var annualBadgeEl = document.getElementById('annualBadge');
+  var annualNoteEl = document.getElementById('annualNote');
+  var currentRegion = ''; // '' = let the server auto-detect
+
+  function formatMoney(amountMinorUnits, currency) {
+    var major = amountMinorUnits / 100;
+    var text = Number.isInteger(major) ? String(major) : major.toFixed(2);
+    if (currency === 'INR') return '₹' + text;
+    if (currency === 'USD') return '$' + text;
+    return currency + ' ' + text;
+  }
+
+  function applyPricing(data) {
+    if (!data) return;
+    priceMonthlyEl.textContent = formatMoney(data.monthly, data.currency);
+    priceAnnualEl.textContent = formatMoney(data.annual, data.currency);
+    var monthlyOverYear = data.monthly * 12;
+    var pct = monthlyOverYear > 0 ? Math.round((1 - data.annual / monthlyOverYear) * 100) : 0;
+    annualBadgeEl.textContent = pct > 0 ? ('Save ' + pct + '% off') : 'Best value';
+    var perMonth = formatMoney(Math.round(data.annual / 12), data.currency);
+    annualNoteEl.textContent = 'Pay for 365 days of access — works out to ' + perMonth + '/month. No auto-renewal.';
+  }
+
+  function refreshPricing() {
+    if (!window.OfferDB || !window.OfferDB.ready) return;
+    var asked = currentRegion;
+    window.OfferDB.getPricing(asked).then(function (data) {
+      if (asked !== currentRegion) return; // a newer selection has since won
+      applyPricing(data);
+    }).catch(function () {
+      // Leave the "—" placeholders — never show a guessed price.
+    });
+  }
+
+  // Best-effort initial guess for which radio starts checked — purely a
+  // display default; the server independently detects the real country
+  // either way, and the user can change this before paying.
+  (function guessInitialRegion() {
+    var guess = 'ROW';
+    try {
+      if (/-in$/i.test(navigator.language || '') || /kolkata|calcutta/i.test(
+        Intl.DateTimeFormat().resolvedOptions().timeZone || ''
+      )) guess = 'IN';
+    } catch (e) { /* keep default */ }
+    var radio = pricingRegionEl && pricingRegionEl.querySelector('input[value="' + guess + '"]');
+    if (radio) radio.checked = true;
+    currentRegion = guess;
+    refreshPricing();
+  })();
+
+  pricingRegionEl && pricingRegionEl.addEventListener('change', function (e) {
+    if (e.target && e.target.name === 'pricingRegion') {
+      currentRegion = e.target.value;
+      refreshPricing();
+    }
+  });
+
   function markSelected(planId) {
     document.querySelectorAll('.plan-card').forEach(function (card) {
       const selected = card.getAttribute('data-card') === planId;
@@ -481,7 +572,10 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
     });
   }
 
-  const PLAN_LABELS = { trial: 'Free Trial (14 days)', monthly: 'Monthly (₹99 — 30 days)', annual: 'Annual (₹799 — 365 days)' };
+  // Plan labels carry no price — the price is whatever the server actually
+  // quoted for this buyer's region (see order.amount/order.currency below),
+  // never a hardcoded figure that could be stale or wrong for their currency.
+  const PLAN_LABELS = { trial: 'Free Trial (14 days)', monthly: 'Monthly (30 days)', annual: 'Annual (365 days)' };
   const PAID = { monthly: true, annual: true };
 
   // Load Razorpay Checkout on demand — no request for people who bounce or
@@ -569,7 +663,7 @@ footer{padding:36px 20px 40px;text-align:center;border-top:1px solid var(--line)
   // failures by err.message.
   async function payWithRazorpay(userEmail, planId) {
     await ensureRazorpayLoaded();
-    const order = await window.OfferDB.createOrder(userEmail, planId);
+    const order = await window.OfferDB.createOrder(userEmail, planId, currentRegion);
     return new Promise(function (resolve, reject) {
       const rzp = new window.Razorpay({
         key: order.keyId,                 // public Razorpay Key ID (safe on client)

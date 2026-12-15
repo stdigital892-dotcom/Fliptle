@@ -23,10 +23,23 @@ test("includes the plan name, the amount, and the active-until date", () => {
   assert.match(html, /5 Oct 2026/);
 });
 
-test("formatAmount: INR renders with the rupee sign, other currencies fall back to a code prefix", () => {
+test("formatAmount: INR renders with the rupee sign, USD with the dollar sign", () => {
   assert.equal(paymentEmail.formatAmount(99, "INR"), "₹99");
   assert.equal(paymentEmail.formatAmount(79.5, "INR"), "₹79.50");
-  assert.equal(paymentEmail.formatAmount(10, "USD"), "USD 10");
+  assert.equal(paymentEmail.formatAmount(3.99, "USD"), "$3.99");
+  assert.equal(paymentEmail.formatAmount(14.99, "USD"), "$14.99");
+});
+
+test("formatAmount: any other currency falls back to a code prefix", () => {
+  assert.equal(paymentEmail.formatAmount(10, "GBP"), "GBP 10");
+});
+
+test("includes the correct symbol end-to-end for a USD confirmation", () => {
+  const html = paymentEmail.buildHtml({ planName: "Monthly", amountRupees: 3.99, currency: "USD", expiresAtMs: Date.UTC(2026, 10, 1) });
+  const text = paymentEmail.buildText({ planName: "Monthly", amountRupees: 3.99, currency: "USD", expiresAtMs: Date.UTC(2026, 10, 1) });
+  assert.match(html, /\$3\.99/);
+  assert.match(text, /\$3\.99/);
+  assert.equal(html.includes("₹"), false);
 });
 
 test("formatIstDate renders a short human date", () => {

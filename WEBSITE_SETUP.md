@@ -269,8 +269,12 @@ copy that got them there differ.
   email field if the param is missing, e.g. a client that strips query strings).
 - Lists the app's core features (porn blocking, 3-day freeze, Shorts/Reels
   control, new-browser auto-block, accountability alerts — marked "Coming soon").
-- Shows three plan cards — Free Trial (₹0/14 days), Monthly (₹99/mo), Annual
-  (₹799/yr, "Save ₹389 · 33% off") — each with a **Choose this plan** button.
+- Shows three plan cards — Free Trial (free/14 days), Monthly, Annual — each
+  with a **Choose this plan** button. Monthly/Annual prices are filled in by
+  `getPricing` (section 6) in the buyer's own currency, with a visible
+  "Pricing region" selector (India / Rest of world) above the cards and a
+  "Prices shown for your region." note; the selector only ever picks between
+  the IN and non-IN tables, the server still always computes the real amount.
 - **Free Trial** writes to `planSelections/{email}` and shows a confirmation.
 - **Monthly / Annual** go through Razorpay Standard Checkout: see section 6.
 
@@ -280,25 +284,57 @@ Uses the same shared Firebase project/config as `index.html`.
 
 ## 6. Razorpay Standard Checkout on the offer page (live)
 
-Live payments use two Cloud Functions in `functions/index.js`, both callable
+Live payments use three Cloud Functions in `functions/index.js`, all callable
 (`onCall` v2, region `asia-south2` — must match Firestore), so the offer page
 never has to touch the Razorpay Key Secret:
 
-- **`createOrder`** — takes `{ email, plan }` (`plan` = `"monthly"` \| `"annual"`),
-  looks up the amount from the server-side `PAID_PLANS` catalog (₹99 = 9900
-  paise, ₹799 = 79900 paise), calls Razorpay's Orders API with Basic Auth
-  (`KEY_ID:KEY_SECRET`), returns `{ orderId, amount, currency, keyId, planName }`.
-  The `keyId` is public and is the only Razorpay identifier that ever reaches
-  the browser. **Amounts come from the server, never the client.**
+- **Pricing** (`functions/pricing.js`) — one country-based price table,
+  server-side only:
+  - `IN`: INR, Monthly ₹99 (9900 paise), Annual ₹799 (79900 paise).
+  - `TIER1` (US, CA, GB, AU, NZ, SG, AE, CH, and every EU member state):
+    USD, Monthly $3.99 (399 cents), Annual $29.99 (2999 cents).
+  - `TIER2` (everywhere else, including an undetectable country): USD,
+    Monthly $1.99 (199 cents), Annual $14.99 (1499 cents).
+  The buyer's country is detected server-side (`functions/geo.js`) — first
+  from a handful of geolocation headers a front end might add
+  (`x-appengine-country`, `x-country-code`, `cf-ipcountry`; none of these
+  actually arrive on a direct Cloud Functions call today, but they're
+  checked in case a CDN/load balancer is ever put in front), then from a
+  free, keyless IP-to-country lookup (`ipapi.co`) on the caller's IP. The
+  offer page's "Pricing region" selector only ever passes `region: "IN"` or
+  `"ROW"`, which only chooses between the IN table and the non-IN tables —
+  it can never select TIER1 vs TIER2 itself, and the server always computes
+  the actual amount regardless of what the client sends.
+- **`getPricing`** — takes `{ region }` (optional override), runs the same
+  detection + price lookup as `createOrder`, and returns
+  `{ currency, monthly, annual, region }` for display only. `createOrder`
+  never trusts this call's output; it always redetects everything itself.
+- **`createOrder`** — takes `{ email, plan, region }` (`plan` =
+  `"monthly"` \| `"annual"`; `region` is the same optional `"IN"`/`"ROW"`
+  override), resolves the price exactly as `getPricing` does, calls
+  Razorpay's Orders API with Basic Auth (`KEY_ID:KEY_SECRET`) for that
+  amount/currency, and returns `{ orderId, amount, currency, keyId,
+  planName, planId, region }`. The `keyId` is public and is the only
+  Razorpay identifier that ever reaches the browser. **The client never
+  sends, and this never accepts, an amount or currency** — only a plan id
+  and an optional region hint. The resolved pricing tier (`IN` \| `TIER1`
+  \| `TIER2`) is stamped into the order's `notes.tier`, which Razorpay
+  echoes back unmodified on the payment entity — that's what `verifyPayment`
+  and `razorpayWebhook` use to recompute the expected price later.
 - **`verifyPayment`** — takes Razorpay's `{ razorpay_order_id,
   razorpay_payment_id, razorpay_signature }` plus `{ email, plan }`,
   recomputes `HMAC-SHA256(orderId + "|" + paymentId, KEY_SECRET)` in hex, and
   compares it against the signature in constant time (`crypto.timingSafeEqual`).
-  If the signature matches, the Admin SDK writes `subscriptions/{email}` with
-  `{ email, plan, planName, amount, currency, status: "active",
-  razorpayPaymentId, razorpayOrderId, startedAt, updatedAt,
-  source: "website" }`. If it doesn't match, the whole request is refused with
-  `permission-denied` and **no write happens**.
+  If the signature matches, it then fetches the order back from Razorpay and
+  checks that the order's actual `amount`/`currency` match
+  `pricing.priceForTier(plan, notes.tier)` — **rejecting (`failed-precondition`)
+  on any mismatch, before writing anything.** Only then does the Admin SDK
+  write `subscriptions/{email}` with `{ email, plan, planName, amount,
+  currency, status: "active", razorpayPaymentId, razorpayOrderId, startedAt,
+  updatedAt, source: "website" }` (any currency — the field names say
+  "rupees" in a couple of old comments, but the value is just major units
+  of whatever `currency` holds). If the signature doesn't match, the whole
+  request is refused with `permission-denied` and **no write happens**.
 
 ### Set the Razorpay secrets
 Both live in Google Secret Manager, never in code, never in the repo. From the
@@ -353,7 +389,9 @@ verify a live deploy with a small real payment instead.
 1. `firebase functions:list` — confirm `createOrder(asia-south2)` and
    `verifyPayment(asia-south2)` appear.
 2. Load `https://fliptle.com/offer?email=test@example.com` in a browser.
-3. Click **Monthly** → the Razorpay Checkout modal should open showing ₹99.
+3. Click **Monthly** → the Razorpay Checkout modal should open showing the
+   price `getPricing`/`createOrder` resolved for your detected (or selected)
+   region — ₹99 for India, or the USD TIER1/TIER2 price elsewhere.
 4. Pay with a Razorpay **test** instrument — e.g. card
    `4111 1111 1111 1111`, any future expiry, any CVV; or UPI id
    `success@razorpay`.
@@ -386,9 +424,13 @@ still gets written.
   **raw** request body (`req.rawBody`, before JSON parsing) using a webhook
   secret, checked with `crypto.timingSafeEqual`. Rejects with `400` on any
   missing/invalid signature.
-- Reads `email`/`plan` from `payment.notes` — the same `notes: { email, plan }`
-  that `createOrder` already passes to the Razorpay Orders API, echoed back
-  onto the payment entity.
+- Reads `email`/`plan`/`tier` from `payment.notes` — the same
+  `notes: { email, plan, tier }` that `createOrder` already passes to the
+  Razorpay Orders API, echoed back onto the payment entity. Rejects
+  (`400`, no write) if `payment.amount`/`payment.currency` don't match
+  `pricing.priceForTier(plan, tier)` — the same mismatch check
+  `verifyPayment` does, applied here against what Razorpay actually
+  captured rather than what the order was created for.
 - **Idempotent:** both this webhook and `verifyPayment` call the same shared
   `subscription.applyPayment()` helper (see `subscription.js`), inside a
   Firestore transaction. It only ever EXTENDS `expiresAt` once per distinct
@@ -396,9 +438,9 @@ still gets written.
   equals the payment id being applied, the prepaid period is left exactly as
   it is — so a Razorpay retry of this webhook, or a race against
   `verifyPayment` applying the same payment first, can never extend the
-  period twice or create two subscription records for one payment. (No
-  email is sent on a successful payment today, so there is nothing to
-  double-send either.)
+  period twice or create two subscription records for one payment. The
+  payment confirmation email (below) is gated on the same `applied` flag,
+  so it's exactly as idempotent, for any currency.
 
 **Register it:** Razorpay dashboard → **Settings → Webhooks → Add New
 Webhook**. Active events: `payment.captured` — the only event this webhook
@@ -414,6 +456,24 @@ firebase functions:secrets:set RAZORPAY_WEBHOOK_SECRET
 ```
 
 then redeploy so the function picks it up.
+
+**International payments checklist (Razorpay dashboard).** Now that
+Monthly/Annual are priced in USD for TIER1/TIER2 buyers, confirm before
+relying on it in production:
+- **Settings → Payment methods / International** — USD (and international
+  cards) must be enabled on the account; Razorpay enables this per-account,
+  not automatically.
+- **Settings → Webhooks** — the existing webhook's active events still
+  cover `payment.captured` regardless of currency; no separate webhook is
+  needed per currency.
+- **Per-transaction / daily limits** — international and USD transactions
+  can have their own limit tier on the account; check these aren't lower
+  than the Annual TIER1 price ($29.99) plus headroom for refund/retry
+  volume.
+- **Settlement currency/account** — confirm how USD captures settle (INR
+  conversion vs. a USD settlement account, if offered) — this doesn't
+  affect anything in this repo, but affects what actually lands in the
+  bank account.
 
 **Known gap — refunds do not revoke access.** `razorpayWebhook` only acts on
 `payment.captured`; a `refund.processed` (or any other) event is currently

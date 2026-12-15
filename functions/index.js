@@ -27,13 +27,27 @@ const RAZORPAY_KEY_ID = defineSecret("RAZORPAY_KEY_ID");
 const RAZORPAY_KEY_SECRET = defineSecret("RAZORPAY_KEY_SECRET");
 const RAZORPAY_WEBHOOK_SECRET = defineSecret("RAZORPAY_WEBHOOK_SECRET");
 
-// Server-side plan catalog. Amounts are authoritative here; the client never
-// gets to say what a plan costs — that's the whole point of server-side order
-// creation + HMAC verification.
-const PAID_PLANS = {
-  monthly: { name: "Monthly", amountPaise: 9900,  currency: "INR" }, // ₹99 / 30 days
-  annual:  { name: "Annual",  amountPaise: 79900, currency: "INR" }, // ₹799 / 365 days
-};
+// Server-side, country-based price table — replaces the old fixed-INR
+// PAID_PLANS. The client never gets to say what a plan costs; see
+// pricing.js and createOrder/verifyPayment below.
+const pricing = require("./pricing");
+const geo = require("./geo");
+
+/**
+ * The region override to actually price with. If country detection failed
+ * AND the user picked no region of their own, this is the one place a
+ * guess is made — from Accept-Language's "-IN" subtag — before falling
+ * through to pricing.priceFor's own TIER2 default. An explicit region
+ * selection, or a successfully detected country, is never touched here;
+ * resolveTier (pricing.js) is what decides whether an "IN" override is
+ * actually honoured against a known country.
+ */
+function effectiveRegionOverride(request, countryCode, regionOverride) {
+  if (!countryCode && !regionOverride && geo.acceptLanguageSuggestsIndia(request.rawRequest)) {
+    return "IN";
+  }
+  return regionOverride;
+}
 
 // Prepaid-period subscription logic shared by verifyPayment and
 // razorpayWebhook, so a payment is applied identically and exactly once no
@@ -290,6 +304,12 @@ exports.createOrder = onCall(
     const data = request.data || {};
     const email = String(data.email || "").trim().toLowerCase();
     const planId = String(data.plan || "").toLowerCase();
+    // offer.html's "Pricing region" selector — only ever "IN" or "ROW", and
+    // only ever picks between the IN and non-IN tables (see pricing.js);
+    // the server still always computes the actual amount below. The client
+    // never sends — and this never accepts — an amount or currency.
+    const regionParam = String(data.region || "").toUpperCase();
+    const regionOverride = regionParam === "IN" || regionParam === "ROW" ? regionParam : "";
 
     // Both are validated BEFORE any order is created, and both are then
     // always sent in notes below — there is no path to a Razorpay order
@@ -298,8 +318,7 @@ exports.createOrder = onCall(
     if (!EMAIL_RE.test(email)) {
       throw new HttpsError("invalid-argument", "A valid email is required.");
     }
-    const plan = PAID_PLANS[planId];
-    if (!plan) {
+    if (!pricing.VALID_PLANS.includes(planId)) {
       throw new HttpsError("invalid-argument", "Unknown plan.");
     }
 
@@ -328,6 +347,18 @@ exports.createOrder = onCall(
     }
     requireLiveRazorpayMode(keyId, "createOrder");
 
+    // Country is detected on the SERVER — never trusted from the client.
+    // Headers first (no network), then a free keyless IP lookup; detectCountry
+    // never throws, but guard anyway so a geo failure never blocks a sale.
+    const countryCode = await geo.detectCountry(request.rawRequest, fetch).catch(() => null);
+    const price = pricing.priceFor(
+      planId, countryCode, effectiveRegionOverride(request, countryCode, regionOverride)
+    );
+    if (!price) {
+      logger.error("createOrder: could not price plan", { planId });
+      throw new HttpsError("invalid-argument", "Unknown plan.");
+    }
+
     // Razorpay receipt is capped at 40 chars.
     const receipt =
       `sub_${planId}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString("hex")}`
@@ -343,10 +374,14 @@ exports.createOrder = onCall(
             "Basic " + Buffer.from(keyId + ":" + keySecret).toString("base64"),
         },
         body: JSON.stringify({
-          amount: plan.amountPaise,
-          currency: plan.currency,
+          amount: price.amount,
+          currency: price.currency,
           receipt,
-          notes: { email, plan: planId },
+          // `tier` is what verifyPayment/razorpayWebhook recompute the
+          // expected price from later — it reflects what the SERVER decided
+          // here, not anything the client sent, and Razorpay echoes notes
+          // back unmodified on the payment entity.
+          notes: { email, plan: planId, tier: price.tier },
         }),
       });
     } catch (e) {
@@ -360,14 +395,17 @@ exports.createOrder = onCall(
       throw new HttpsError("internal", "Could not create payment order.");
     }
 
-    logger.info("Razorpay order created", { orderId: body.id, email, plan: planId });
+    logger.info("Razorpay order created", {
+      orderId: body.id, email, plan: planId, tier: price.tier, currency: price.currency,
+    });
     return {
       orderId: body.id,
       amount: body.amount,
       currency: body.currency,
       keyId,        // safe to expose — this is the public Razorpay Key ID
-      planName: plan.name,
+      planName: price.planName,
       planId,
+      region: price.tier === "IN" ? "IN" : "ROW",
     };
   }
 );
@@ -392,8 +430,7 @@ exports.verifyPayment = onCall(
     if (!EMAIL_RE.test(email)) {
       throw new HttpsError("invalid-argument", "A valid email is required.");
     }
-    const plan = PAID_PLANS[planId];
-    if (!plan) {
+    if (!pricing.VALID_PLANS.includes(planId)) {
       throw new HttpsError("invalid-argument", "Unknown plan.");
     }
 
@@ -419,6 +456,36 @@ exports.verifyPayment = onCall(
       throw new HttpsError("permission-denied", "Payment verification failed.");
     }
 
+    // Fetch the order back from Razorpay — the authoritative record of what
+    // was actually priced and (via `notes.tier`) what the server decided at
+    // createOrder time. The client payload carries no amount/currency at
+    // all; this is the only source either is ever read from here.
+    let orderBody;
+    try {
+      const orderRes = await fetch(
+        "https://api.razorpay.com/v1/orders/" + encodeURIComponent(orderId),
+        { headers: { Authorization: "Basic " + Buffer.from(keyId + ":" + keySecret).toString("base64") } }
+      );
+      orderBody = await orderRes.json().catch(() => ({}));
+      if (!orderRes.ok) {
+        logger.error("verifyPayment: could not fetch order", { status: orderRes.status, orderId });
+        throw new HttpsError("internal", "Could not verify payment.");
+      }
+    } catch (e) {
+      if (e instanceof HttpsError) throw e;
+      logger.error("verifyPayment: Razorpay orders fetch network error", { message: e && e.message });
+      throw new HttpsError("unavailable", "Could not reach payment provider.");
+    }
+
+    const tier = String((orderBody.notes || {}).tier || "").toUpperCase();
+    const price = pricing.priceForTier(planId, tier);
+    if (!price || price.amount !== orderBody.amount || price.currency !== orderBody.currency) {
+      logger.error("verifyPayment: order amount/currency does not match server price — rejecting", {
+        orderId, paymentId,
+      });
+      throw new HttpsError("failed-precondition", "Payment verification failed.");
+    }
+
     // Admin SDK bypasses Firestore rules — `subscriptions` stays fully locked
     // down (`allow read, write: if false`) to the client. Shared with
     // razorpayWebhook so the two paths can never disagree on expiresAt.
@@ -427,9 +494,9 @@ exports.verifyPayment = onCall(
       {
         email,
         planId,
-        planName: plan.name,
-        amountRupees: plan.amountPaise / 100,  // rupees, matches WEBSITE_SETUP.md schema
-        currency: plan.currency,
+        planName: price.planName,
+        amountRupees: price.amount / 100,  // major units of whichever currency — rupees or dollars
+        currency: price.currency,
         paymentId,
         orderId,
         source: "website",
@@ -438,7 +505,7 @@ exports.verifyPayment = onCall(
     );
 
     logger.info("Subscription activated", {
-      email, plan: planId, paymentId, applied: result.applied,
+      email, plan: planId, paymentId, applied: result.applied, currency: price.currency,
     });
 
     // Confirmation email: only on the call that actually extended expiresAt
@@ -449,9 +516,9 @@ exports.verifyPayment = onCall(
       try {
         await sendPaymentConfirmationEmailNow({
           email,
-          planName: plan.name,
-          amountRupees: plan.amountPaise / 100,
-          currency: plan.currency,
+          planName: price.planName,
+          amountRupees: price.amount / 100,
+          currency: price.currency,
           expiresAtMs: result.expiresAtMs,
         });
       } catch (e) {
@@ -464,7 +531,7 @@ exports.verifyPayment = onCall(
     return {
       status: "active",
       plan: planId,
-      planName: plan.name,
+      planName: price.planName,
       expiresAt: result.expiresAtMs,
     };
   }
@@ -549,6 +616,32 @@ exports.getTrialStatus = onCall(
     const trialUsed = !!(plan && (plan.selectedPlan === "trial" || plan.trialStartedAt));
     const everPaid = subSnap.exists;
     return { trialUsed: trialUsed || everPaid };
+  }
+);
+
+// ============================================================================
+// getPricing — lets offer.html display the correct currency and amount for
+// Monthly/Annual before the user ever clicks a plan. Uses the exact same
+// server-side country detection + price table as createOrder, so what's
+// shown here always matches what createOrder will actually charge for the
+// same (region override) input. Display only — createOrder never trusts
+// this call's output, and re-detects the country itself.
+// ============================================================================
+exports.getPricing = onCall(
+  { region: RAZORPAY_REGION, cors: true },
+  async (request) => {
+    const regionParam = String((request.data || {}).region || "").toUpperCase();
+    const regionOverride = regionParam === "IN" || regionParam === "ROW" ? regionParam : "";
+    const countryCode = await geo.detectCountry(request.rawRequest, fetch).catch(() => null);
+    const effectiveRegion = effectiveRegionOverride(request, countryCode, regionOverride);
+    const monthly = pricing.priceFor("monthly", countryCode, effectiveRegion);
+    const annual = pricing.priceFor("annual", countryCode, effectiveRegion);
+    return {
+      currency: monthly.currency,
+      monthly: monthly.amount,
+      annual: annual.amount,
+      region: monthly.tier === "IN" ? "IN" : "ROW",
+    };
   }
 );
 
@@ -982,7 +1075,6 @@ exports.razorpayWebhook = onRequest(
       fv: paymentFieldValues,
       logger,
       webhookSecret: () => trimSecret(RAZORPAY_WEBHOOK_SECRET.value()),
-      paidPlans: PAID_PLANS,
       emailRe: EMAIL_RE,
       nowMs: admin.firestore.Timestamp.now().toMillis(),
       sendPaymentConfirmationEmail: sendPaymentConfirmationEmailNow,
