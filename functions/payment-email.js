@@ -22,12 +22,17 @@ function formatIstDate(ms) {
   return d.getUTCDate() + " " + months[d.getUTCMonth()] + " " + d.getUTCFullYear();
 }
 
-/** 99 + "INR" -> "₹99"; falls back to "<currency> <amount>" for anything else. */
+/**
+ * 99 + "INR" -> "₹99"; 3.99 + "USD" -> "$3.99"; falls back to
+ * "<currency> <amount>" for any other currency.
+ */
 function formatAmount(amountRupees, currency) {
   const amount = Number(amountRupees);
   const text = Number.isInteger(amount) ? String(amount) : amount.toFixed(2);
-  if ((currency || "INR").toUpperCase() === "INR") return "₹" + text;
-  return (currency || "").toUpperCase() + " " + text;
+  const cur = (currency || "INR").toUpperCase();
+  if (cur === "INR") return "₹" + text;
+  if (cur === "USD") return "$" + text;
+  return cur + " " + text;
 }
 
 function buildHtml({ planName, amountRupees, currency, expiresAtMs }) {
