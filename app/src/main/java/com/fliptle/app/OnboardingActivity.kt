@@ -28,6 +28,11 @@ class OnboardingActivity : AppCompatActivity() {
 
     private var step = STEP_INTRO
 
+    /** The step saved in onSaveInstanceState before this recreation, if any.
+     *  Only ever consulted by [everPastIntro]; never trusted as the step
+     *  itself, since it can go stale while the bundle was held. */
+    private var savedInstanceStep: Int? = null
+
     private lateinit var progressSection: View
     private lateinit var progressText: TextView
     private lateinit var progressBar: ProgressBar
@@ -83,8 +88,21 @@ class OnboardingActivity : AppCompatActivity() {
         // permission step: MainActivity holds them on the inbox screen.
         if (routeIfUnpaid()) return
 
+        // Always recompute from LIVE state, every create -- never trust a
+        // bare field default (STEP_INTRO) or a saved step number on its own.
+        // A saved step (restored below into savedInstanceStep) only ever
+        // feeds [everPastIntro]'s "has this device been past Intro before"
+        // check inside resumeStep(); the step itself is never taken at face
+        // value, since it can go stale (e.g. a permission revoked while the
+        // bundle was held).
+        savedInstanceStep = savedInstanceState?.getInt(KEY_STEP, -1)?.takeIf { it >= 0 }
         step = resumeStep()
         render()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_STEP, step)
     }
 
     /**
@@ -92,11 +110,19 @@ class OnboardingActivity : AppCompatActivity() {
      * what makes resuming after the process was killed mid-onboarding (C2) land
      * on the right step instead of always restarting at Usage access, and what
      * sends a completed user back to a permission that was revoked afterward.
-     * Not-signed-in users still see the atmospheric Intro screen first, exactly
-     * as before; the live picker only takes over from Sign-in onward.
+     *
+     * Intro is shown ONLY for a user who is signed out AND has never been past
+     * it (no permission granted yet either) -- NOT simply "step == STEP_INTRO
+     * right now", which is what let a process-death recreation (where the
+     * `step` field resets to its STEP_INTRO default) fall back to Intro even
+     * for an already-signed-in user mid-permission-step. [everPastIntro] is
+     * checked here instead of a bare signed-in check so a transient false from
+     * AuthGate.signedIn() (e.g. Firebase Auth not yet restored its persisted
+     * session right after a process restart) still can't bounce a user with
+     * any permission already granted back to Intro.
      */
     private fun resumeStep(): Int {
-        if (!AuthGate.signedIn(this)) return STEP_INTRO
+        if (!everPastIntro()) return STEP_INTRO
         return when (liveStep()) {
             OnboardingStep.SIGN_IN -> STEP_SIGNIN
             OnboardingStep.USAGE -> STEP_USAGE
@@ -118,6 +144,23 @@ class OnboardingActivity : AppCompatActivity() {
         battery = Permissions.hasBatteryExemption(this)
     )
 
+    /**
+     * True once Intro no longer needs to be shown: signed in, OR any single
+     * enforcement permission already granted (covers a signed-in check that
+     * is transiently false right after a process restart, before Firebase
+     * Auth has restored its persisted session -- a granted permission is
+     * independent proof this device has been through onboarding before), OR
+     * a saved step from before this recreation was already past Intro.
+     */
+    private fun everPastIntro(): Boolean = OnboardingStepPicker.everPastIntro(
+        signedIn = AuthGate.signedIn(this),
+        usage = Permissions.hasUsageAccess(this),
+        overlay = Permissions.hasOverlay(this),
+        accessibility = Permissions.isAccessibilityEnabled(this),
+        battery = Permissions.hasBatteryExemption(this),
+        savedStepWasPastIntro = savedInstanceStep != null && savedInstanceStep != STEP_INTRO
+    )
+
     /** Signed in means Intro and Sign-in are behind us (and the paywall was
      *  cleared to get here), so the flow begins at the first permission step. */
     private fun firstStep(): Int = if (AuthGate.signedIn(this)) STEP_USAGE else STEP_INTRO
@@ -134,12 +177,16 @@ class OnboardingActivity : AppCompatActivity() {
         // Covers system-Back landing here from the profile screen before the
         // paywall is cleared.
         if (routeIfUnpaid()) return
-        // Re-pick from live state on every resume (C2) — e.g. returning from the
-        // Settings screen for the step we're on, or from granting several
-        // permissions in one Settings visit, or a permission having been
-        // revoked since. The atmospheric Intro page is left alone: it has no
-        // live requirement of its own and is only ever left via "Get started".
-        if (step != STEP_INTRO) step = resumeStep()
+        // Re-pick from live state on EVERY resume (C2), including while on
+        // Intro -- e.g. returning from the Settings screen for the step we're
+        // on, or from granting several permissions in one Settings visit, or
+        // a permission having been revoked since, or (the actual bug here)
+        // landing back on this same, still-alive Activity instance showing
+        // Intro because an earlier onCreate briefly saw a transiently-false
+        // signed-in check. resumeStep()/everPastIntro() decide on their own
+        // whether Intro is still correct; there is no case where skipping
+        // this call is the safer choice.
+        step = resumeStep()
         render()
     }
 
@@ -344,6 +391,8 @@ class OnboardingActivity : AppCompatActivity() {
     companion object {
         /** PLACEHOLDER — replace with the real Fliptle tutorial video URL. */
         private const val TUTORIAL_URL = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+
+        private const val KEY_STEP = "step"
 
         private const val STEP_INTRO = 0
         private const val STEP_SIGNIN = 1

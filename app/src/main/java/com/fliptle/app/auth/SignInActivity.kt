@@ -558,8 +558,17 @@ class SignInActivity : AppCompatActivity() {
      * permission step). Starting it with CLEAR_TASK also drops any stale
      * onboarding screen from the back stack; onboarding resumes later at the
      * permission steps once the user is entitled.
+     *
+     * This hop is otherwise completely silent (MainActivity renders nothing
+     * itself before immediately redirecting again), so the last thing shown
+     * here is a brief "Signed in as <email>" status and a disabled Continue
+     * button -- visible feedback that something happened, rather than the
+     * screen just vanishing with no acknowledgement.
      */
     private fun proceed() {
+        disableAll()
+        val who = auth?.currentUser?.email ?: auth?.currentUser?.uid
+        if (who != null) status(getString(R.string.auth_signed_in, who))
         startActivity(
             Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
