@@ -217,7 +217,8 @@ class FreezeWizardActivity : AppCompatActivity() {
             }
             STEP_DOMAINS -> {
                 titleText.setText(R.string.wizard_domains_title)
-                bodyText.setText(R.string.wizard_domains_body)
+                bodyText.text = getString(R.string.wizard_domains_body) + "\n\n" +
+                    getString(R.string.wizard_domains_surface_note)
                 primaryButton.setText(R.string.save)
             }
             STEP_SURFACES -> {
@@ -234,12 +235,22 @@ class FreezeWizardActivity : AppCompatActivity() {
         bodyText.setText(R.string.wizard_ready_body)
         primaryButton.setText(R.string.freeze_start)
 
-        summaryText.text = listOf(
+        val lines = mutableListOf(
             getString(R.string.wizard_summary_apps, draft.apps.size),
             getString(R.string.wizard_summary_domains, draft.domains.size),
             getString(R.string.wizard_summary_reels, onOff(draft.reels)),
             getString(R.string.wizard_summary_shorts, onOff(draft.shorts))
-        ).joinToString("\n")
+        )
+        // One-line note whenever the domain-vs-surface exclusion will actually
+        // apply for this draft: the domain is blocked AND its surface toggle
+        // is on, so the native app stays usable while only the player blocks.
+        if (draft.shorts && ("youtube.com" in draft.domains || "youtu.be" in draft.domains)) {
+            lines.add(getString(R.string.wizard_youtube_exclusion_note))
+        }
+        if (draft.reels && "instagram.com" in draft.domains) {
+            lines.add(getString(R.string.wizard_instagram_exclusion_note))
+        }
+        summaryText.text = lines.joinToString("\n")
 
         val freeze = FreezeStore(this)
         readyHint.text = when {

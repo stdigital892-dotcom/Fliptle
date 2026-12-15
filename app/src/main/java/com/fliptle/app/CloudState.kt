@@ -114,6 +114,11 @@ object CloudState {
         if (cloudDays > 0 || cloudApproved) {
             UninstallGateStore(ctx).applyCloudLatch(cloudDays, cloudApproved)
         }
+        // DomainBlocklist.addAll() above already recomputed BlockedDomainApps,
+        // but against the surfaces values as they were BEFORE the Reels/
+        // Shorts union just above changed them -- recompute again now that
+        // both reflect the restored state.
+        BlockedDomainApps.recompute(ctx)
     }
 
     private fun asLong(v: Any?): Long = when (v) {
