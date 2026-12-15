@@ -42,15 +42,43 @@ test("resolveTier: no override follows the detected country", () => {
   assert.equal(pricing.resolveTier(null, ""), "TIER2");
 });
 
-test("resolveTier: the IN region override always forces the IN table", () => {
-  assert.equal(pricing.resolveTier("US", "IN"), "IN");
+test("resolveTier: the IN region override is only honoured when India was actually detected", () => {
+  assert.equal(pricing.resolveTier("IN", "IN"), "IN");
+});
+
+test("resolveTier: the IN region override is IGNORED when a different real country is detected — loophole fix", () => {
+  // Detected US + region=IN must price as TIER1 (US), never the INR table.
+  assert.equal(pricing.resolveTier("US", "IN"), "TIER1");
+  assert.equal(pricing.resolveTier("BR", "IN"), "TIER2");
+});
+
+test("resolveTier: the IN region override IS honoured when detection fails outright (no country at all)", () => {
   assert.equal(pricing.resolveTier(null, "IN"), "IN");
+  assert.equal(pricing.resolveTier("", "IN"), "IN");
+  assert.equal(pricing.resolveTier(undefined, "IN"), "IN");
 });
 
 test("resolveTier: the ROW region override never lands on IN, even if the detected country is India", () => {
   assert.equal(pricing.resolveTier("IN", "ROW"), "TIER2");
   assert.equal(pricing.resolveTier("US", "ROW"), "TIER1");
   assert.equal(pricing.resolveTier("BR", "ROW"), "TIER2");
+});
+
+test("resolveTier: detection failed + region=ROW still defaults to TIER2 (never IN)", () => {
+  assert.equal(pricing.resolveTier(null, "ROW"), "TIER2");
+});
+
+test("resolveTier: detection failed + no region chosen defaults to TIER2 (pricing.js never guesses India on its own)", () => {
+  assert.equal(pricing.resolveTier(null, ""), "TIER2");
+  assert.equal(pricing.resolveTier("", ""), "TIER2");
+});
+
+test("isKnownCountry: a real two-letter code is known; blank/null/garbage is not", () => {
+  assert.equal(pricing.isKnownCountry("IN"), true);
+  assert.equal(pricing.isKnownCountry("us"), true);
+  assert.equal(pricing.isKnownCountry(""), false);
+  assert.equal(pricing.isKnownCountry(null), false);
+  assert.equal(pricing.isKnownCountry("USA"), false);
 });
 
 test("priceFor: a bogus plan id never prices, and an unrecognizable country string just falls back to TIER2", () => {

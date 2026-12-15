@@ -35,19 +35,37 @@ function tierForCountry(countryCode) {
   return "TIER2";
 }
 
+/** True for a well-formed two-letter code — i.e. detection actually resolved one. */
+function isKnownCountry(countryCode) {
+  return /^[A-Za-z]{2}$/.test(String(countryCode || "").trim());
+}
+
 /**
  * The offer.html "Pricing region" selector only ever picks between the IN
  * table and the non-IN tables — it can never itself select TIER1 vs TIER2,
  * which stays purely server-detected from the country. `regionOverride` is
  * "IN" | "ROW" | "" (unset).
+ *
+ * Closing a pricing loophole: "IN" is only honoured when the server
+ * actually detected India, or detection failed outright (no country code
+ * at all) — never when it positively detected a DIFFERENT real country.
+ * Without this, anyone outside India could send region="IN" and buy at
+ * the INR price regardless of where they actually are. "ROW" has no such
+ * restriction — it only ever steers a result away from the IN table,
+ * which is always safe to honour regardless of what was detected.
  */
 function resolveTier(countryCode, regionOverride) {
-  if (regionOverride === "IN") return "IN";
+  const detectionFailed = !isKnownCountry(countryCode);
+  if (regionOverride === "IN") {
+    if (detectionFailed) return "IN";
+    return tierForCountry(countryCode); // "IN" honoured only if that's what was actually detected
+  }
   if (regionOverride === "ROW") {
+    if (detectionFailed) return "TIER2";
     const detected = tierForCountry(countryCode);
     return detected === "IN" ? "TIER2" : detected; // a non-India override never lands on the IN table
   }
-  return tierForCountry(countryCode);
+  return detectionFailed ? "TIER2" : tierForCountry(countryCode);
 }
 
 /** The price row for an already-resolved tier key. null for an unknown plan/tier. */
@@ -71,6 +89,7 @@ module.exports = {
   PRICE_TABLE,
   TIER1_COUNTRIES,
   tierForCountry,
+  isKnownCountry,
   resolveTier,
   priceForTier,
   priceFor,

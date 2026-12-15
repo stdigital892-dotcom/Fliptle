@@ -33,6 +33,22 @@ const RAZORPAY_WEBHOOK_SECRET = defineSecret("RAZORPAY_WEBHOOK_SECRET");
 const pricing = require("./pricing");
 const geo = require("./geo");
 
+/**
+ * The region override to actually price with. If country detection failed
+ * AND the user picked no region of their own, this is the one place a
+ * guess is made — from Accept-Language's "-IN" subtag — before falling
+ * through to pricing.priceFor's own TIER2 default. An explicit region
+ * selection, or a successfully detected country, is never touched here;
+ * resolveTier (pricing.js) is what decides whether an "IN" override is
+ * actually honoured against a known country.
+ */
+function effectiveRegionOverride(request, countryCode, regionOverride) {
+  if (!countryCode && !regionOverride && geo.acceptLanguageSuggestsIndia(request.rawRequest)) {
+    return "IN";
+  }
+  return regionOverride;
+}
+
 // Prepaid-period subscription logic shared by verifyPayment and
 // razorpayWebhook, so a payment is applied identically and exactly once no
 // matter which path processes it first. See subscription.js.
@@ -335,7 +351,9 @@ exports.createOrder = onCall(
     // Headers first (no network), then a free keyless IP lookup; detectCountry
     // never throws, but guard anyway so a geo failure never blocks a sale.
     const countryCode = await geo.detectCountry(request.rawRequest, fetch).catch(() => null);
-    const price = pricing.priceFor(planId, countryCode, regionOverride);
+    const price = pricing.priceFor(
+      planId, countryCode, effectiveRegionOverride(request, countryCode, regionOverride)
+    );
     if (!price) {
       logger.error("createOrder: could not price plan", { planId });
       throw new HttpsError("invalid-argument", "Unknown plan.");
@@ -615,8 +633,9 @@ exports.getPricing = onCall(
     const regionParam = String((request.data || {}).region || "").toUpperCase();
     const regionOverride = regionParam === "IN" || regionParam === "ROW" ? regionParam : "";
     const countryCode = await geo.detectCountry(request.rawRequest, fetch).catch(() => null);
-    const monthly = pricing.priceFor("monthly", countryCode, regionOverride);
-    const annual = pricing.priceFor("annual", countryCode, regionOverride);
+    const effectiveRegion = effectiveRegionOverride(request, countryCode, regionOverride);
+    const monthly = pricing.priceFor("monthly", countryCode, effectiveRegion);
+    const annual = pricing.priceFor("annual", countryCode, effectiveRegion);
     return {
       currency: monthly.currency,
       monthly: monthly.amount,

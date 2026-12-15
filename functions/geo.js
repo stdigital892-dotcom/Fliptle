@@ -66,4 +66,25 @@ async function detectCountry(req, fetchImpl) {
   }
 }
 
-module.exports = { COUNTRY_HEADERS, countryFromHeaders, clientIp, countryFromIp, detectCountry };
+/**
+ * Last-resort pricing hint for when country detection fails outright AND
+ * the user picked no region themselves: does the browser's Accept-Language
+ * header carry an "-IN" region subtag (e.g. "en-IN", "hi-IN")? Used only to
+ * decide whether to default to the IN price table instead of TIER2 — never
+ * trusted over an actual detected country, and never overrides an explicit
+ * region selection (see index.js).
+ */
+function acceptLanguageSuggestsIndia(req) {
+  if (!req) return false;
+  const value = typeof req.get === "function" ? req.get("accept-language") : req.headers && req.headers["accept-language"];
+  return /-in\b/i.test(String(value || ""));
+}
+
+module.exports = {
+  COUNTRY_HEADERS,
+  countryFromHeaders,
+  clientIp,
+  countryFromIp,
+  detectCountry,
+  acceptLanguageSuggestsIndia,
+};

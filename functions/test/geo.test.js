@@ -61,3 +61,14 @@ test("detectCountry: never throws even if everything fails", async () => {
   const req = { headers: {} };
   await assert.doesNotReject(geo.detectCountry(req, async () => { throw new Error("down"); }));
 });
+
+test("acceptLanguageSuggestsIndia: true for an -IN region subtag, case-insensitively", () => {
+  assert.equal(geo.acceptLanguageSuggestsIndia(reqWithHeaders({ "accept-language": "en-IN,en;q=0.9" })), true);
+  assert.equal(geo.acceptLanguageSuggestsIndia(reqWithHeaders({ "accept-language": "hi-in" })), true);
+});
+
+test("acceptLanguageSuggestsIndia: false for anything else, including no header at all", () => {
+  assert.equal(geo.acceptLanguageSuggestsIndia(reqWithHeaders({ "accept-language": "en-US,en;q=0.9" })), false);
+  assert.equal(geo.acceptLanguageSuggestsIndia(reqWithHeaders({})), false);
+  assert.equal(geo.acceptLanguageSuggestsIndia(null), false);
+});
